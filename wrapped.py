@@ -1,14 +1,26 @@
-"""Wrapped. A month of the Brain as a Spotify Wrapped style page (Dec 5 2026).
+"""Wrapped. Your Claude Code month or year as a Spotify Wrapped style story.
 
-    python -I wrapped.py              last full month
-    python -I wrapped.py 2026-11      a given month
-    python -I wrapped.py 2026-11 --png   also save the last card as a 1080x1350 PNG to post
+    python -I wrapped.py                 last full month
+    python -I wrapped.py 2026-11         a given month
+    python -I wrapped.py 2026            a whole year
+    python -I wrapped.py 2026-11 --png   also save two share cards as PNG
+                                         out/<period>.png        1080x1350, LinkedIn
+                                         out/<period>-story.png  1080x1920, phone stories
 
-Reads only, never writes to the Brain. The page lands in out/<month>.html and
-shows counts and area names only (no people, no note text), so it is safe to
-screenshot and share.
+Options
+    --notes PATH     notes folder for the notes slides (else WRAPPED_NOTES or NOTES_DIR,
+                     else ~/Notes when it exists). No folder, no notes slides.
+    --name NAME      name on the cover and card (else WRAPPED_NAME, else git user.name)
+    --chat PATH      claude.ai export, the zip or its conversations.json, for app chat counts
+    --theme NAME     card color for the PNGs, violet, green, sunset or ocean
+    --demo           made-up numbers, for screenshots
+    --no-claude      leave out the Claude Code slides
+    --out DIR        where the files go (default out next to this script)
 
-Sources
+Reads only, never writes to the notes or to Claude's folders. The page shows counts
+only (no prompt text, no titles, no people), so it is safe to share.
+
+Notes folder sources (the first Wrapped, Dec 5 2026)
   01 Brain/Archive/Tasks Archive <month>.md   ticked tasks, by area heading
   01 Brain/Transcripts/Index.md               Claude chats and their message counts
   01 Brain/Daily/<date>.md                    days logged and Log lines
@@ -16,36 +28,68 @@ Sources
   05 Personal/Journal/Entries/<date>*         journal days (file names only)
   %LOCALAPPDATA%/notch/tokens.json            tokens per day
   %LOCALAPPDATA%/notch/week/<date>.json       laptop hours per area
+Claude Code sources are listed in claude_stats.py.
 """
 from __future__ import annotations
 
-import html
 import json
 import os
 import re
+import subprocess
 import sys
 from datetime import date, timedelta
 from pathlib import Path
 
-HOME = Path(os.environ.get("NOTES_DIR", Path.home() / "Notes"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # python -I leaves the script folder off the path
+
+import claude_stats  # noqa: E402
+import story  # noqa: E402
+from story import short  # noqa: E402,F401
+
+HOME = Path(os.environ.get("WRAPPED_NOTES") or os.environ.get("NOTES_DIR") or Path.home() / "Notes")
 BRAIN = HOME / "01 Brain"
 JOURNAL = HOME / "05 Personal" / "Journal" / "Entries"
 NOTCH = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "notch"
 OUT = Path(__file__).resolve().parent / "out"
 
-# area, label, words that point at it in a heading or chat title
-AREAS = [
-    ("pega", "Pega", r"\bpega\b"),
-    ("rcig", "RCIG", r"\brcig\b|bootcamp|ctrl build|networking night"),
+# area, label, words that point at it in a heading or chat title. Your own areas go in
+# config.json next to this file, {"areas": [{"key": "work", "label": "Work", "match": "regex"}]}
+DEFAULT_AREAS = [
+    ("work", "Work", r"\bwork\b|client|project|office"),
+    ("school", "School", r"school|course|class|exam|midterm|study|homework|\bcfa\b"),
     ("career", "Career", r"career|\bjobs?\b|interview|resume|offer"),
-    ("school", "School and CFA", r"\bcfa\b|course|\beco\b|\brsm\b|exam|midterm|test \d|study"),
-    ("events", "Events", r"events"),
-    ("ai", "AI builds", r"\bai\b|notch|tv remote|claude|skill|brain"),
-    ("life", "Life", r"\blife\b|journal|flight|gmail"),
+    ("club", "Club", r"\bclub\b|events?\b|meetup|networking"),
+    ("ai", "AI builds", r"\bai\b|claude|skill|notch|brain|\bbuild"),
+    ("life", "Life", r"\blife\b|journal|flight|travel|health|gmail"),
 ]
-COLORS = {"pega": "#ff6b4a", "rcig": "#7c5cff", "career": "#1ed760", "school": "#ffb020",
-          "events": "#ff4fa3", "ai": "#2fb7ff", "life": "#b0e05a", "other": "#8a8f98"}
+CONFIG = Path(__file__).resolve().parent / "config.json"
+
+
+def load_areas(path: Path = CONFIG) -> list[tuple[str, str, str]]:
+    try:
+        rows = json.loads(path.read_text("utf-8")).get("areas") or []
+        areas = [(str(r["key"]), str(r["label"]), str(r["match"])) for r in rows]
+        for _, _, pat in areas:
+            re.compile(pat)
+        return areas or DEFAULT_AREAS
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, re.error):
+        return DEFAULT_AREAS
+
+
+AREAS = load_areas()
 LABEL = {a: l for a, l, _ in AREAS} | {"other": "Other"}
+COLORS = {a: story.PALETTE[i % len(story.PALETTE)] for i, (a, _, _) in enumerate(AREAS)} | {"other": "#8a8f98"}
+
+
+def set_notes(path: Path):
+    """Point the notes slides at a folder. Takes the full layout (01 Brain inside)
+    or a bare Brain folder."""
+    global HOME, BRAIN, JOURNAL
+    HOME = Path(path).expanduser()
+    if (HOME / "01 Brain").is_dir():
+        BRAIN, JOURNAL = HOME / "01 Brain", HOME / "05 Personal" / "Journal" / "Entries"
+    else:
+        BRAIN, JOURNAL = HOME, HOME / "Journal"
 
 
 def area_of(text: str) -> str:
@@ -72,45 +116,67 @@ def month_days(y: int, m: int) -> list[date]:
 
 
 def streak(days: set[date]) -> int:
-    best = run = 0
-    for d in sorted(days):
-        run = run + 1 if d - timedelta(days=1) in days else 1
-        best = max(best, run)
-    return best
+    return claude_stats.streak(days)
 
 
-def short(n: float) -> str:
-    for size, suf in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
-        if n >= size:
-            v = n / size
-            return (f"{v:.1f}" if v < 100 else f"{v:.0f}").replace(".0", "") + suf
-    return f"{n:.0f}"
+# ---------- periods ----------
 
+def period(arg: str | None, today: date | None = None) -> dict:
+    """'2026-11' a month, '2026' a year, None the last full month."""
+    today = today or date.today()
+    if not arg:
+        last = today.replace(day=1) - timedelta(days=1)
+        arg = f"{last.year}-{last.month:02d}"
+    if re.fullmatch(r"\d{4}", arg):
+        y = int(arg)
+        start, end = date(y, 1, 1), date(y + 1, 1, 1)
+        return {"kind": "year", "key": arg, "start": start, "end": end, "label": arg,
+                "span": (min(end, today + timedelta(days=1)) - start).days if start <= today else 365}
+    mt = re.fullmatch(r"(\d{4})-(\d{1,2})", arg)
+    if not mt or not 1 <= int(mt.group(2)) <= 12:
+        raise SystemExit(f"Period must look like 2026-11 or 2026, got {arg!r}")
+    y, m = int(mt.group(1)), int(mt.group(2))
+    start = date(y, m, 1)
+    end = date(y + 1, 1, 1) if m == 12 else date(y, m + 1, 1)
+    return {"kind": "month", "key": f"{y}-{m:02d}", "start": start, "end": end,
+            "label": start.strftime("%B %Y"), "span": (end - start).days}
+
+
+# ---------- notes folder ----------
 
 def collect(y: int, m: int) -> dict:
-    key = f"{y}-{m:02d}"
-    days = month_days(y, m)
-    d: dict = {"key": key, "name": date(y, m, 1).strftime("%B %Y"), "areas": {}}
+    """One month of the notes folder (kept for the weekly run and the tests)."""
+    return collect_notes(period(f"{y}-{m:02d}"))
+
+
+def collect_notes(p: dict) -> dict:
+    start, end, key = p["start"], p["end"], p["key"]
+    days = [start + timedelta(days=i) for i in range((end - start).days)]
+    inside = lambda iso: start.isoformat() <= iso < end.isoformat()   # noqa: E731
+    d: dict = {"key": key, "name": p["label"], "areas": {}}
 
     def bump(area, n=1):
         d["areas"][area] = d["areas"].get(area, 0) + n
 
-    # tasks done, counted under each area heading of the month's archive
-    area, done, by_area = "other", 0, {}
-    for line in read(BRAIN / "Archive" / f"Tasks Archive {key}.md").splitlines():
-        if line.startswith("## "):
-            area = "people" if "people" in line.lower() else area_of(line[3:])
-        elif line.startswith("- [x]") and area != "people":
-            done += 1
-            by_area[area] = by_area.get(area, 0) + 1
-            bump(area)
+    # tasks done, counted under each area heading of each month's archive
+    done, by_area = 0, {}
+    months = sorted({x.strftime("%Y-%m") for x in days})
+    for mk in months:
+        area = "other"
+        for line in read(BRAIN / "Archive" / f"Tasks Archive {mk}.md").splitlines():
+            if line.startswith("## "):
+                area = "people" if "people" in line.lower() else area_of(line[3:])
+            elif line.startswith("- [x]") and area != "people":
+                done += 1
+                by_area[area] = by_area.get(area, 0) + 1
+                bump(area)
     d["tasks"], d["tasks_by_area"] = done, by_area
 
     # Claude chats from the transcript index
     chats, msgs, per_day = 0, 0, {}
     for line in read(BRAIN / "Transcripts" / "Index.md").splitlines():
-        mt = re.match(rf"- ({key}-\d\d) \[\[[^|\]]*\|([^\]]*)\]\], (\d+) messages", line)
-        if not mt or "journal session" in mt.group(2):
+        mt = re.match(r"- (\d{4}-\d\d-\d\d) \[\[[^|\]]*\|([^\]]*)\]\], (\d+) messages", line)
+        if not mt or not inside(mt.group(1)) or "journal session" in mt.group(2):
             continue
         chats += 1
         msgs += int(mt.group(3))
@@ -128,7 +194,7 @@ def collect(y: int, m: int) -> dict:
         logged += 1
         log = text.split("## Log", 1)[-1].split("\n## ", 1)[0] if "## Log" in text else ""
         lines += sum(1 for l in log.splitlines() if l.startswith("- ") and len(l) > 3)
-    d["days_logged"], d["log_lines"], d["month_len"] = logged, lines, len(days)
+    d["days_logged"], d["log_lines"], d["month_len"] = logged, lines, p["span"]
 
     d["meetings"] = sum(1 for f in (BRAIN / "Meetings").glob(f"{key}-* *.md")
                         if "email history" not in f.name.lower())
@@ -136,16 +202,16 @@ def collect(y: int, m: int) -> dict:
     jdays = set()
     if JOURNAL.exists():
         for f in JOURNAL.iterdir():
-            mt = re.match(rf"({key}-\d\d)", f.name)
-            if mt:
+            mt = re.match(r"(\d{4}-\d\d-\d\d)", f.name)
+            if mt and inside(mt.group(1)):
                 jdays.add(date.fromisoformat(mt.group(1)))
     d["journal"], d["journal_streak"] = len(jdays), streak(jdays)
 
     toks = {}
     try:
         all_days = json.loads(read(NOTCH / "tokens.json")).get("days", {})
-        toks = {k: v for k, v in all_days.items() if k.startswith(key)}
-    except ValueError:
+        toks = {k: v for k, v in all_days.items() if k.startswith(key) and isinstance(v, (int, float))}
+    except (ValueError, AttributeError):
         pass
     d["tokens"] = sum(toks.values())
     d["token_day"] = max(toks.items(), key=lambda kv: kv[1]) if toks else None
@@ -155,7 +221,7 @@ def collect(y: int, m: int) -> dict:
         try:
             for a, s in json.loads(read(NOTCH / "week" / f"{day.isoformat()}.json"))["areas"].items():
                 hours[a] = hours.get(a, 0) + s
-        except (ValueError, KeyError):
+        except (ValueError, KeyError, TypeError):
             pass
     d["laptop_hours"] = sum(hours.values()) / 3600
 
@@ -164,6 +230,12 @@ def collect(y: int, m: int) -> dict:
     d["top"] = ranked[0][0] if ranked else "other"
     return d
 
+
+def notes_empty(d: dict) -> bool:
+    return not any(d[k] for k in ("tasks", "chats", "days_logged", "meetings", "journal")) and d["laptop_hours"] < 1
+
+
+# ---------- the page ----------
 
 def n_of(n: int, word: str) -> str:
     return f"{n} {word}" if n == 1 else f"{n} {word}s"
@@ -174,146 +246,164 @@ def nice_day(iso: str) -> str:
     return f"{x:%A}, {x:%b} {x.day}"
 
 
-def cards(d: dict) -> list[tuple[str, str, str, str]]:
-    """(colour, small line, big text, line under). Cards with no data are skipped."""
-    c = []
-    c.append(("#7c5cff", "Your", d["name"].split()[0], "Wrapped. Scroll down."))
-    if d["tasks"]:
-        top = max(d["tasks_by_area"].items(), key=lambda kv: kv[1])
-        c.append(("#1ed760", "You finished", n_of(d["tasks"], "task"),
-                  f"{top[1]} of them for {LABEL[top[0]]}."))
-    if d["chats"]:
-        sub = f"{d['messages']:,} messages back and forth."
-        if d["chat_day"]:
-            sub += f" Busiest was {nice_day(d['chat_day'][0])}, {d['chat_day'][1]} chats."
-        c.append(("#2fb7ff", "You ran", n_of(d["chats"], "Claude chat"), sub))
-    if d["tokens"]:
-        sub = (f"Biggest day {nice_day(d['token_day'][0])}, {short(d['token_day'][1])}."
-               if d["token_day"] else "")
-        c.append(("#ff6b4a", "Tokens used", short(d["tokens"]), sub))
-    if d["meetings"]:
-        c.append(("#ffb020", "You sat in", n_of(d["meetings"], "meeting"), "Every one written up in the Brain."))
-    if d["days_logged"]:
-        c.append(("#ff4fa3", "You logged", f"{d['days_logged']} of {d['month_len']} days",
-                  f"{d['log_lines']} Log lines in the daily notes."))
-    if d["journal"] >= 3:                                  # one or two entries reads as a low score
-        c.append(("#b0e05a", "You journaled", n_of(d["journal"], "day"),
-                  f"Longest streak {n_of(d['journal_streak'], 'day')} in a row."))
-    if d["laptop_hours"] >= 1:
-        c.append(("#2fb7ff", "Tracked at the laptop", f"{d['laptop_hours']:.0f} hours", "By the notch week tracker."))
-    if d["ranked"]:
-        c.append((COLORS.get(d["top"], "#7c5cff"), "Your top area", LABEL[d["top"]],
-                  "Most tasks and chats this month."))
-    return c
+def git_name() -> str:
+    try:
+        out = subprocess.run(["git", "config", "--global", "user.name"], capture_output=True, text=True, timeout=5)
+        return out.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
 
 
-def bars(d: dict) -> str:
-    top = max((n for _, n in d["ranked"]), default=1) or 1   # longest bar is the top area
-    rows = []
-    for a, n in d["ranked"][:6]:
-        rows.append(f'<div class="bar"><span>{html.escape(LABEL[a])}</span>'
-                    f'<i style="width:{n / top * 100:.0f}%;background:{COLORS[a]}"></i><b>{n}</b></div>')
-    return "".join(rows)
+def first_name(full: str) -> str:
+    """'marcus-berner' -> 'Marcus'. Only the first name goes on the card."""
+    bits = re.split(r"[\s._-]+", full.strip())
+    return bits[0][:1].upper() + bits[0][1:] if bits and bits[0] else ""
 
 
-def page(d: dict) -> str:
-    sections = []
-    for i, (col, small, big, sub) in enumerate(cards(d)):
-        sections.append(
-            f'<section style="--c:{col}"><div class="in"><p class="s">{html.escape(small)}</p>'
-            f'<h1>{html.escape(big)}</h1><p class="u">{html.escape(sub)}</p></div>'
-            f'<div class="n">{i + 1:02d}</div></section>')
-    stats = [("Tasks", d["tasks"]), ("Chats", d["chats"]), ("Tokens", short(d["tokens"])),
-             ("Meetings", d["meetings"]), ("Days logged", d["days_logged"])] + ([("Journal", d["journal"])] if d["journal"] >= 3 else [])
-    grid = "".join(f"<div><b>{v}</b><span>{k}</span></div>" for k, v in stats if v not in (0, "0"))
-    sections.append(
-        f'<section class="end" style="--c:#7c5cff"><div class="in"><p class="s">{html.escape(d["name"])}</p>'
-        f'<h2>The month in one card</h2><div class="grid">{grid}</div>'
-        f'<div class="bars">{bars(d)}</div><p class="foot">Made from my own notes with a script I built with Claude Code.</p>'
-        f'</div></section>')
-    return TEMPLATE.replace("{{title}}", html.escape(d["name"] + " Wrapped")).replace("{{body}}", "".join(sections))
+def retention_warning(c: dict | None, p: dict, today: date | None = None) -> str:
+    if not c:
+        return ""
+    today = today or date.today()
+    keep = c.get("cleanup_days")
+    if keep and keep >= 365:
+        return ""
+    oldest = date.fromisoformat(c["oldest_log"]) if c.get("oldest_log") else None
+    gone = oldest and oldest > p["start"]
+    if not gone and p["start"] >= today - timedelta(days=keep or 30):
+        return ""
+    lead = (f"Your Claude Code logs start on {oldest:%b} {oldest.day}, so earlier days are missing. " if gone
+            else "Claude Code clears chat logs after 30 days by default. ")
+    return lead + 'Set "cleanupPeriodDays" to 365 in ~/.claude/settings.json to keep a full year.'
 
 
-TEMPLATE = """<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{{title}}</title>
-<style>
-*{box-sizing:border-box;margin:0}
-html,body{height:100%;background:#0b0b0f;color:#fff;font-family:"Segoe UI Variable Display","Segoe UI",system-ui,sans-serif}
-body{overflow-y:scroll;scroll-snap-type:y mandatory}
-section{height:100vh;scroll-snap-align:start;position:relative;display:flex;align-items:center;
-  padding:8vw;overflow:hidden;background:radial-gradient(120% 90% at 85% 10%,var(--c) 0%,#0b0b0f 62%)}
-section::after{content:"";position:absolute;width:70vmin;height:70vmin;border-radius:50%;right:-18vmin;bottom:-22vmin;
-  background:var(--c);opacity:.22;filter:blur(2px)}
-.in{position:relative;z-index:1;max-width:900px}
-.s{font-size:clamp(18px,3vw,28px);font-weight:600;opacity:.85;letter-spacing:.02em}
-h1{font-size:clamp(56px,12vw,150px);line-height:.95;font-weight:800;letter-spacing:-.04em;margin:.12em 0 .2em}
-h2{font-size:clamp(34px,6vw,64px);font-weight:800;letter-spacing:-.03em;margin:.2em 0 .6em}
-.u{font-size:clamp(17px,2.4vw,24px);opacity:.8;max-width:34em;line-height:1.35}
-.n{position:absolute;left:8vw;bottom:6vh;font-weight:700;opacity:.4;letter-spacing:.2em;font-size:14px}
-.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-bottom:26px}
-.grid div{background:#ffffff14;border-radius:16px;padding:16px 18px}
-.grid b{display:block;font-size:clamp(28px,4.5vw,44px);font-weight:800;letter-spacing:-.02em}
-.grid span{opacity:.7;font-size:14px}
-.bar{display:grid;grid-template-columns:130px 1fr 42px;align-items:center;gap:12px;margin:9px 0;font-size:15px}
-.bar i{display:block;height:12px;border-radius:6px;min-width:6px}
-.bar b{text-align:right;opacity:.85}
-.foot{margin-top:26px;opacity:.55;font-size:14px}
-body.all{overflow:visible}body.all section{height:640px}body.all .n{bottom:36px}
-body.share{overflow:hidden}body.share section{display:none}body.share section.end{display:flex;height:1350px;padding:96px}
-body.share .s{font-size:34px}body.share h2{font-size:84px}body.share .grid{gap:22px;margin-bottom:48px}
-body.share .grid div{padding:26px 28px;border-radius:24px}body.share .grid b{font-size:68px}body.share .grid span{font-size:22px}
-body.share .bar{grid-template-columns:240px 1fr 70px;font-size:26px;margin:16px 0}body.share .bar i{height:18px;border-radius:9px}
-body.share .foot{font-size:22px;margin-top:44px}
-@media (max-width:640px){.grid{grid-template-columns:repeat(2,1fr)}.bar{grid-template-columns:96px 1fr 34px}}
-</style></head><body>{{body}}
-<script>var h=location.hash.slice(1);if(h=="all"||h=="share")document.body.classList.add(h)</script></body></html>
-"""
+def build(p: dict, notes: dict | None = None, claude: dict | None = None, chat: dict | None = None,
+          name: str = "", theme: str = "violet", warn: str = "") -> dict:
+    has_claude = bool(claude and claude.get("prompts"))
+    lead = ("Your Claude Code story" + (" and your notes" if notes else "")) if has_claude else \
+        ("A look back at your notes" if notes else "A look back")
+    return {"name": name, "label": p["label"], "kind": p["kind"], "key": p["key"], "start": p["start"],
+            "end": p["end"], "span": p["span"], "lead": lead + ". Tap through.",
+            "claude": claude if has_claude else None, "persona": claude_stats.personality(claude) if has_claude else None,
+            "notes": notes, "chat": chat, "theme": theme if theme in story.THEMES else "violet",
+            "warn": warn, "labels": LABEL, "colors": COLORS}
 
 
-def edge() -> str | None:
-    for base in (os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles")):
-        if base and (Path(base) / "Microsoft/Edge/Application/msedge.exe").exists():
-            return str(Path(base) / "Microsoft/Edge/Application/msedge.exe")
+def page(d: dict | None, claude: dict | None = None, p: dict | None = None, **kw) -> str:
+    """The story page. d is the notes dict from collect(), or None."""
+    if p is None:
+        p = period(d["key"]) if d else period(None)
+    return story.render(build(p, notes=d, claude=claude, **kw))
+
+
+def chrome() -> str | None:
+    """Edge or Chrome, for drawing the PNGs headless. Nothing opens on screen."""
+    import shutil
+    cands = []
+    for base in (os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles"), os.environ.get("LOCALAPPDATA")):
+        if base:
+            cands += [Path(base) / "Microsoft/Edge/Application/msedge.exe", Path(base) / "Google/Chrome/Application/chrome.exe"]
+    cands += [Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+              Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+              Path("/Applications/Chromium.app/Contents/MacOS/Chromium")]
+    for c in cands:
+        if c.exists():
+            return str(c)
+    for n in ("google-chrome", "chromium", "chromium-browser", "microsoft-edge", "msedge"):
+        if shutil.which(n):
+            return shutil.which(n)
     return None
 
 
-def share_png(html_file: Path) -> Path | None:
-    """The last card as a 1080x1350 PNG (LinkedIn portrait), drawn by headless Edge.
-    Nothing opens on screen."""
-    import subprocess
+edge = chrome
+
+
+def shot(html_file: Path, png: Path, w: int, h: int, hash_: str) -> Path | None:
     import tempfile
-    exe = edge()
+    exe = chrome()
     if not exe:
-        print("Edge not found, no PNG made")
+        print("No Edge or Chrome found, no PNG made")
         return None
-    png = html_file.with_suffix(".png")
     with tempfile.TemporaryDirectory() as prof:
         subprocess.run([exe, "--headless=new", "--disable-gpu", "--hide-scrollbars", f"--user-data-dir={prof}",
-                        "--timeout=4000", "--window-size=1080,1350", f"--screenshot={png}",
-                        html_file.resolve().as_uri() + "#share"], timeout=60, capture_output=True)
+                        "--timeout=4000", f"--window-size={w},{h}", f"--screenshot={png}",
+                        html_file.resolve().as_uri() + "#" + hash_], timeout=90, capture_output=True)
     return png if png.exists() else None
 
 
-def main() -> int:
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    if args:
-        y, m = map(int, args[0].split("-"))
-    else:
-        first = date.today().replace(day=1) - timedelta(days=1)
-        y, m = first.year, first.month
-    d = collect(y, m)
-    OUT.mkdir(exist_ok=True)
-    out = OUT / f"{d['key']}.html"
-    out.write_text(page(d), "utf-8")
-    print(f"{d['name']}: {d['tasks']} tasks, {d['chats']} chats, {short(d['tokens'])} tokens, "
-          f"{d['meetings']} meetings, {d['days_logged']} days logged, {d['journal']} journal days, "
-          f"top area {LABEL[d['top']]}")
-    print(out)
-    if "--png" in sys.argv:
-        png = share_png(out)
+def share_png(html_file: Path, theme: str = "violet") -> list[Path]:
+    """The share cards, 1080x1350 (LinkedIn) and 1080x1920 (stories)."""
+    out = []
+    for w, h, mode, suffix in ((1080, 1350, "share", ""), (1080, 1920, "story", "-story")):
+        png = shot(html_file, html_file.with_name(html_file.stem + suffix + ".png"), w, h, f"{mode}&theme={theme}")
         if png:
+            out.append(png)
+    return out
+
+
+def arg_value(argv: list[str], flag: str) -> str | None:
+    for i, a in enumerate(argv):
+        if a == flag and i + 1 < len(argv):
+            return argv[i + 1]
+        if a.startswith(flag + "="):
+            return a.split("=", 1)[1]
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    takes = {"--notes", "--name", "--chat", "--theme", "--out"}
+    pos, skip = [], False
+    for a in argv:
+        if skip:
+            skip = False
+            continue
+        if a in takes:
+            skip = True
+        elif not a.startswith("--"):
+            pos.append(a)
+    p = period(pos[0] if pos else None)
+    theme = arg_value(argv, "--theme") or "violet"
+    out_dir = Path(arg_value(argv, "--out") or OUT)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if "--demo" in argv:
+        import demo
+        W = demo.build(p, theme)
+        out = out_dir / f"demo-{p['key']}.html"
+        out.write_text(story.render(W), "utf-8")
+        print(f"Demo {p['label']}, made-up numbers")
+    else:
+        notes_path = arg_value(argv, "--notes")
+        if notes_path:
+            set_notes(Path(notes_path))
+        notes = collect_notes(p) if BRAIN.is_dir() else None
+        if notes and notes_empty(notes):
+            notes = None
+        claude = None if "--no-claude" in argv else claude_stats.scan(p["start"], p["end"])
+        chat = None
+        if arg_value(argv, "--chat"):
+            chat = claude_stats.chat_stats(claude_stats.load_chat_export(Path(arg_value(argv, "--chat"))), p["start"], p["end"])
+        name = first_name(arg_value(argv, "--name") or os.environ.get("WRAPPED_NAME") or git_name())
+        warn = retention_warning(claude, p)
+        W = build(p, notes, claude, chat, name, theme, warn)
+        out = out_dir / f"{p['key']}.html"
+        out.write_text(story.render(W), "utf-8")
+        c = W["claude"]
+        bits = []
+        if c:
+            bits += [f"{c['prompts']:,} prompts", f"{c['active_minutes'] / 60:.0f} hours", f"{len(c['days'])} days active",
+                     f"{short(c['tokens']['total'])} tokens", f"type {W['persona']['code']}"]
+        if notes:
+            bits += [f"{notes['tasks']} tasks", f"{notes['chats']} chats", f"{notes['meetings']} meetings",
+                     f"{notes['days_logged']} days logged", f"{notes['journal']} journal days", f"top area {LABEL[notes['top']]}"]
+        if chat:
+            bits.append(f"{chat['chats']} app chats")
+        print(f"{p['label']}: " + (", ".join(bits) or "no data found"))
+        if warn:
+            print("Note:", warn)
+    print(out)
+    if "--png" in argv:
+        for png in share_png(out, W["theme"]):
             print(png)
     return 0
 
